@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Frac } from '../core/fraction';
 import { SketchDoc, constraintPoints, findPoint } from '../core/model';
 import { analyzeFreedom } from '../core/solver';
-import { Camera, ScreenPoint, toScreen, toSketchRounded } from '../core/projection';
+import { Camera, ScreenPoint, toScreen, toSketch, toSketchRounded } from '../core/projection';
 import type { DragPreview } from '../app/reducer';
+import type { RegionModel } from '../core/regions';
+import { loopPoints } from '../core/regions';
 
 type Tool = 'select' | 'point' | 'segment' | 'dimension';
 type DimKind = 'horiz' | 'vert' | 'sameX' | 'sameY' | 'equalDiff' | 'fixed';
@@ -20,6 +22,7 @@ export interface CanvasCallbacks {
   onDimensionPick: (pointId: string) => void;
   onBackground: () => void;
   onDeletePoint: (pointId: string) => void;
+  onPickRegion: (x: Frac, y: Frac) => void;
 }
 
 export interface CanvasProps {
@@ -32,6 +35,9 @@ export interface CanvasProps {
   selectedConstraints: string[];
   highlight: string[];
   hoverConstraint: string | null;
+  regionMode: boolean;
+  regionModel: RegionModel | null;
+  selectedRegionId: string | null;
   drag: {
     pointId: string;
     pointer: ScreenPoint | null;
@@ -57,7 +63,8 @@ const SNAP = 0.25;
 const HIT = 11;
 
 export default function Canvas(props: CanvasProps) {
-  const { doc, camera, tool, selectedPoints, selectedSegments, highlight, drag } = props;
+  const { doc, camera, tool, selectedPoints, selectedSegments, highlight, drag, regionMode, regionModel, selectedRegionId } =
+    props;
   const shellRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const [size, setSize] = useState({ width: 800, height: 600 });
@@ -125,6 +132,14 @@ export default function Canvas(props: CanvasProps) {
 
     if (event.button === 1 || event.altKey) {
       beginPan(event);
+      return;
+    }
+
+    // Region mode: clicking empty canvas picks the finite face under the exact
+    // pointer coordinate (no rounding/snapping). Points stay draggable.
+    if (regionMode && regionModel && !pointId) {
+      const exact = toSketch(camera, sx, sy);
+      props.callbacks.onPickRegion(exact.x, exact.y);
       return;
     }
 
@@ -280,6 +295,10 @@ export default function Canvas(props: CanvasProps) {
         <rect x={0} y={0} width={size.width} height={size.height} fill="#fdfdfe" />
         {grid}
 
+        {regionMode && regionModel && (
+          <RegionOverlay model={regionModel} camera={camera} selectedRegionId={selectedRegionId} />
+        )}
+
         {/* segments */}
         {renderDoc.segments.map((s) => {
           const a = findPoint(renderDoc, s.a);
@@ -395,6 +414,112 @@ function distanceToSegment(px: number, py: number, a: ScreenPoint, b: ScreenPoin
   let t = ((px - a.x) * dx + (py - a.y) * dy) / len2;
   t = Math.max(0, Math.min(1, t));
   return Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy));
+}
+
+function regionPath(camera: Camera, pts: { x: Frac; y: Frac }[]): string {
+  return pts
+    .map((p, i) => {
+      const s = toScreen(camera, p.x, p.y);
+      return `${i === 0 ? 'M' : 'L'}${s.x.toFixed(2)},${s.y.toFixed(2)}`;
+    })
+    .join(' ') + ' Z';
+}
+
+const REGION_FILLS = ['#dbeafe', '#dcfce7', '#fef3c7', '#fce7f3', '#e0e7ff', '#ccfbf1'];
+
+function RegionOverlay(props: { model: RegionModel; camera: Camera; selectedRegionId: string | null }) {
+  const { model, camera, selectedRegionId } = props;
+  return (
+    <g pointerEvents="none" data-region-overlay="1">
+      {/* finite face fills (even-odd so a hole is punched out) */}
+      {model.faces.map((face, i) => {
+        const fill = REGION_FILLS[i % REGION_FILLS.length];
+        const selected = face.id === selectedRegionId;
+        const d = [regionPath(camera, loopPoints(model, face.outer)), ...face.holes.map((h) => regionPath(camera, loopPoints(model, h)))].join(' ');
+        return (
+          <path
+            key={`fill-${face.id}`}
+            d={d}
+            fill={face.selfTouching ? '#fee2e2' : fill}
+            fillRule="evenodd"
+            opacity={selected ? 0.95 : face.selfTouching ? 0.4 : 0.6}
+            stroke="none"
+          />
+        );
+      })}
+      {/* outer rings: solid; hole rings: dashed */}
+      {model.faces.map((face) => {
+        const selected = face.id === selectedRegionId;
+        const stroke = face.selfTouching ? '#b91c1c' : selected ? '#1d4ed8' : '#0e7490';
+        return (
+          <g key={`ring-${face.id}`}>
+            <path
+              d={regionPath(camera, loopPoints(model, face.outer))}
+              fill="none"
+              stroke={stroke}
+              strokeWidth={selected ? 2.6 : 1.6}
+            />
+            {face.holes.map((h, hi) => (
+              <path
+                key={`hole-${face.id}-${hi}`}
+                d={regionPath(camera, loopPoints(model, h))}
+                fill="none"
+                stroke={stroke}
+                strokeWidth={1.3}
+                strokeDasharray="5 4"
+              />
+            ))}
+          </g>
+        );
+      })}
+      {/* dangling edges: amber markers */}
+      {model.dangling.map((d) => {
+        const e = model.edges.find((ed) => ed.id === d.edgeId);
+        if (!e) return null;
+        const a = model.nodes[e.u];
+        const b = model.nodes[e.v];
+        const pa = toScreen(camera, a.x, a.y);
+        const pb = toScreen(camera, b.x, b.y);
+        return (
+          <line
+            key={`dang-${d.edgeId}`}
+            x1={pa.x}
+            y1={pa.y}
+            x2={pb.x}
+            y2={pb.y}
+            stroke="#b45309"
+            strokeWidth={2.4}
+            strokeDasharray="2 3"
+            opacity={0.9}
+          />
+        );
+      })}
+      {/* self-touch junctions: red cross with exact coordinate */}
+      {model.selfTouchJunctions.map((j) => {
+        const s = toScreen(camera, j.x, j.y);
+        return (
+          <g key={`junc-${j.nodeId}`}>
+            <circle cx={s.x} cy={s.y} r={7} fill="none" stroke="#b91c1c" strokeWidth={2} />
+            <line x1={s.x - 5} y1={s.y - 5} x2={s.x + 5} y2={s.y + 5} stroke="#b91c1c" strokeWidth={2} />
+            <line x1={s.x - 5} y1={s.y + 5} x2={s.x + 5} y2={s.y - 5} stroke="#b91c1c" strokeWidth={2} />
+            <text x={s.x + 9} y={s.y - 9} fontSize={11} fill="#7f1d1d">
+              接点 ({j.x.toDisplay()}, {j.y.toDisplay()})
+            </text>
+          </g>
+        );
+      })}
+      {/* region id labels at the outer-ring centroid-ish corner */}
+      {model.faces.map((face) => {
+        const p0 = model.nodes[face.outer.nodes[0]];
+        const s = toScreen(camera, p0.x, p0.y);
+        return (
+          <text key={`label-${face.id}`} x={s.x + 6} y={s.y + 14} fontSize={12} fontWeight={700} fill={face.selfTouching ? '#7f1d1d' : '#155e75'}>
+            {face.id} {face.area.toDisplay()}
+          </text>
+        );
+      })}
+    </g>
+  );
 }
 
 function buildGrid(camera: Camera, width: number, height: number): React.ReactNode {

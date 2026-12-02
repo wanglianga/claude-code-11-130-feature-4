@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import Canvas from './ui/Canvas';
-import { AcceptancePanel, DocumentPanel, GeometryPanel, ProjectsPanel } from './ui/panels';
+import { AcceptancePanel, DocumentPanel, GeometryPanel, ProjectsPanel, RegionAcceptancePanel, RegionPanel } from './ui/panels';
 import { DimensionHint, Inspector, SolvePanel, Toolbar } from './ui/shell';
 import type { DimKind, Tool } from './ui/shell';
 import { ConstraintDialog, DeletePreviewDialog, ImportErrorDialog, WitnessBox } from './ui/dialogs';
@@ -16,6 +16,19 @@ import {
 import { analyzeFreedom, solveDocument, solveDrag, validateDocument, WitnessDetail } from './core/solver';
 import { Camera, DEFAULT_CAMERA, fitCamera, toScreen } from './core/projection';
 import { buildRectangleDoc, buildTwoRectangleDoc, withEqualWidthBridge } from './core/scenarios';
+import {
+  buildDanglingInLoopDoc,
+  buildOpenTJunctionDoc,
+  buildOverlayEdgeDoc,
+  buildPinchDoc,
+  buildRingDoc,
+  buildSmallGapDoc,
+  buildSparseSweepDoc,
+  buildSplitRectangleDoc,
+} from './core/regionScenarios';
+import { buildRegionModel, pickRegion } from './core/regions';
+import { runRegionAcceptance } from './core/regionAcceptance';
+import type { RegionAcceptanceReport } from './core/regionAcceptance';
 import { exportSketchSvg } from './core/exportSvg';
 import { deserializeDoc, serializeDoc } from './core/serialize';
 import { runAcceptance } from './core/acceptance';
@@ -71,6 +84,9 @@ export default function App() {
   const [storageNote, setStorageNote] = useState('正在连接 IndexedDB…');
   const [importError, setImportError] = useState<string | null>(null);
   const [acceptance, setAcceptance] = useState(() => runAcceptance());
+  const [regionMode, setRegionMode] = useState(false);
+  const [selectedRegionId, setSelectedRegionId] = useState<string | null>(null);
+  const [regionAcceptance, setRegionAcceptance] = useState<RegionAcceptanceReport>(() => runRegionAcceptance());
   const [canvasSize, setCanvasSize] = useState({ width: 960, height: 720 });
   const sizeRef = useRef(canvasSize);
   sizeRef.current = canvasSize;
@@ -129,6 +145,39 @@ export default function App() {
 
   const shownDoc = useMemo(() => renderDoc(state), [state]);
   const freedom = useMemo(() => analyzeFreedom(state.doc), [state.doc]);
+
+  // Regions are derived ONLY from the committed document, so the overlay, the
+  // side panel and the SVG export can never mix a stale area with new edges.
+  // The fingerprint changes with every source geometry edit, forcing a rebuild.
+  const regionModel = useMemo(() => {
+    if (!regionMode) return null;
+    return buildRegionModel(state.doc);
+  }, [state.doc, regionMode]);
+
+  // Keep the selection valid whenever the derived model is rebuilt.
+  useEffect(() => {
+    if (selectedRegionId && regionModel && !regionModel.faces.some((x) => x.id === selectedRegionId)) {
+      setSelectedRegionId(null);
+    }
+  }, [regionModel, selectedRegionId]);
+
+  const handlePickRegion = useCallback(
+    (x: Frac, y: Frac) => {
+      if (!regionModel) return;
+      const face = pickRegion(regionModel, { x, y });
+      if (!face) {
+        setSelectedRegionId(null);
+        setMessage('info', '该位置没有可点选的封闭零件（可能落在孔内、外部或自接触接点附近）');
+        return;
+      }
+      setSelectedRegionId(face.id);
+      setMessage(
+        'success',
+        `${face.id}：面积 ${face.area.toDisplay()}，外环 ${face.outer.nodes.length} 节点、孔 ${face.holes.length} 个，来源线段 ${face.sources.join('、')}`,
+      );
+    },
+    [regionModel, setMessage],
+  );
 
   const commit = useCallback(
     (doc: SketchDoc, label: string, highlight: string[] = []) => {
@@ -429,9 +478,25 @@ export default function App() {
   );
 
   const exportSvg = useCallback(() => {
-    const svg = exportSketchSvg(stateRef.current.doc, { title: stateRef.current.doc.name });
+    const includeRegions = stateRef.current && regionMode;
+    const svg = exportSketchSvg(stateRef.current.doc, {
+      title: stateRef.current.doc.name,
+      includeRegions: Boolean(includeRegions),
+    });
     downloadText(`${sanitizeFilename(stateRef.current.doc.name)}.svg`, svg, 'image/svg+xml');
-    setMessage('success', '已导出 SVG（几何与尺寸来自同一提交状态）');
+    setMessage(
+      'success',
+      includeRegions ? '已导出 SVG（含区域覆盖，区域与几何来自同一提交快照）' : '已导出 SVG（几何与尺寸来自同一提交状态）',
+    );
+  }, [regionMode, setMessage]);
+
+  const exportRegionSvg = useCallback(() => {
+    const svg = exportSketchSvg(stateRef.current.doc, {
+      title: stateRef.current.doc.name,
+      includeRegions: true,
+    });
+    downloadText(`${sanitizeFilename(stateRef.current.doc.name)}-regions.svg`, svg, 'image/svg+xml');
+    setMessage('success', '已导出区域 SVG（同一提交快照新算，绝不混用旧面积）');
   }, [setMessage]);
 
   const exportProject = useCallback(() => {
@@ -441,8 +506,7 @@ export default function App() {
   }, [setMessage]);
 
   const newDoc = useCallback(
-    (kind: 'rect' | 'two' | 'bridge' | 'empty') => {
-      let doc: SketchDoc;
+    (kind: 'rect' | 'two' | 'bridge' | 'empty') => {      let doc: SketchDoc;
       if (kind === 'rect') doc = { ...buildRectangleDoc(), id: uniqueDocId(), name: '验收矩形' };
       else if (kind === 'two') doc = { ...buildTwoRectangleDoc(), id: uniqueDocId(), name: '双矩形' };
       else if (kind === 'bridge') doc = { ...withEqualWidthBridge(buildTwoRectangleDoc()), id: uniqueDocId(), name: '双矩形+等差桥' };
@@ -460,6 +524,42 @@ export default function App() {
         };
       }
       loadDoc(doc, '已载入示例');
+    },
+    [loadDoc],
+  );
+
+  const loadRegionDemo = useCallback(
+    (kind: 'split' | 'overlay' | 'sparse' | 't' | 'gap' | 'ring' | 'dangling' | 'pinch') => {
+      let demo: SketchDoc;
+      switch (kind) {
+        case 'split':
+          demo = { ...buildSplitRectangleDoc(), id: uniqueDocId() };
+          break;
+        case 'overlay':
+          demo = { ...buildOverlayEdgeDoc(), id: uniqueDocId() };
+          break;
+        case 'sparse':
+          demo = { ...buildSparseSweepDoc(), id: uniqueDocId() };
+          break;
+        case 't':
+          demo = { ...buildOpenTJunctionDoc(), id: uniqueDocId() };
+          break;
+        case 'gap':
+          demo = { ...buildSmallGapDoc(), id: uniqueDocId() };
+          break;
+        case 'ring':
+          demo = { ...buildRingDoc(), id: uniqueDocId() };
+          break;
+        case 'dangling':
+          demo = { ...buildDanglingInLoopDoc(), id: uniqueDocId() };
+          break;
+        case 'pinch':
+          demo = { ...buildPinchDoc(), id: uniqueDocId() };
+          break;
+      }
+      setRegionMode(true);
+      setSelectedRegionId(null);
+      loadDoc(demo, `已载入区域示例「${demo.name}」`);
     },
     [loadDoc],
   );
@@ -496,6 +596,7 @@ export default function App() {
         if (e.key.toLowerCase() === 'p') setTool('point');
         if (e.key.toLowerCase() === 'l') setTool('segment');
         if (e.key.toLowerCase() === 'd') setTool('dimension');
+        if (e.key.toLowerCase() === 'r') setRegionMode((v) => !v);
         if (e.key === 'Delete' || e.key === 'Backspace') {
           const current = stateRef.current;
           if (current.selection.points.length === 1) requestDeletePoint(current.selection.points[0]);
@@ -529,8 +630,10 @@ export default function App() {
           canUndo={state.past.length > 0}
           canRedo={state.future.length > 0}
           dragging={Boolean(state.drag)}
+          regionMode={regionMode}
           onTool={setTool}
           onDimKind={setDimKind}
+          onToggleRegions={() => setRegionMode((v) => !v)}
           onUndo={() => dispatch({ type: 'undo' })}
           onRedo={() => dispatch({ type: 'redo' })}
           onClearSelection={() => {
@@ -543,6 +646,7 @@ export default function App() {
         <div className="spacer" />
         <div className="row" style={{ gap: 8 }}>
           <button onClick={exportSvg}>导出 SVG</button>
+          <button onClick={exportRegionSvg}>导出区域 SVG</button>
           <button onClick={exportProject}>导出工程</button>
           <button className="primary" onClick={() => void saveCurrent()} disabled={saving}>
             {saving ? '保存中…' : state.dirty ? '保存更改' : '已保存'}
@@ -561,6 +665,9 @@ export default function App() {
           selectedConstraints={state.selection.constraints}
           highlight={state.highlight}
           hoverConstraint={hoverConstraint}
+          regionMode={regionMode}
+          regionModel={regionModel}
+          selectedRegionId={selectedRegionId}
           drag={
             state.drag
               ? {
@@ -609,6 +716,7 @@ export default function App() {
               setPendingSegmentFrom(null);
             },
             onDeletePoint: requestDeletePoint,
+            onPickRegion: handlePickRegion,
           }}
         />
 
@@ -650,6 +758,7 @@ export default function App() {
           onDemoTwo={() => newDoc('two')}
           onDemoBridged={() => newDoc('bridge')}
           onNewEmpty={() => newDoc('empty')}
+          onRegionDemo={(kind) => loadRegionDemo(kind)}
         />
         <Inspector
           doc={doc}
@@ -712,7 +821,11 @@ export default function App() {
           }}
           onRefresh={() => void refreshProjects()}
         />
+        {regionMode && regionModel && (
+          <RegionPanel model={regionModel} selectedRegionId={selectedRegionId} onSelectRegion={setSelectedRegionId} />
+        )}
         <AcceptancePanel report={acceptance} onRefresh={() => setAcceptance(runAcceptance())} />
+        <RegionAcceptancePanel report={regionAcceptance} onRefresh={() => setRegionAcceptance(runRegionAcceptance())} />
       </aside>
 
       {dialogOpen && (

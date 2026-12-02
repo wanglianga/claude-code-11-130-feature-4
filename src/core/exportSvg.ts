@@ -2,6 +2,7 @@ import { Frac } from './fraction';
 import { SketchDoc, constraintPoints, describeConstraint, findPoint } from './model';
 import { analyzeFreedom } from './solver';
 import { serializeDoc } from './serialize';
+import { buildRegionModel, loopPoints } from './regions';
 
 /**
  * Standalone SVG export. The drawing and the dimension table are generated
@@ -138,6 +139,43 @@ export interface ExportOptions {
   includePoints?: boolean;
   title?: string;
   timestamp?: string;
+  /** Derive and draw regions from the SAME snapshot used for the rest of the SVG. */
+  includeRegions?: boolean;
+}
+
+const REGION_FILLS = ['#dbeafe', '#dcfce7', '#fef3c7', '#fce7f3', '#e0e7ff', '#ccfbf1'];
+
+function regionGraphics(doc: SketchDoc, view: View): { drawing: string; rows: string; fingerprint: string } {
+  const model = buildRegionModel(doc);
+  const fills: string[] = [];
+  const rings: string[] = [];
+  const rows: string[] = [];
+  model.faces.forEach((face, i) => {
+    const fill = REGION_FILLS[i % REGION_FILLS.length];
+    const pathOf = (pts: { x: Frac; y: Frac }[]) =>
+      pts
+        .map((p, k) => {
+          const px = view.toPx(p.x, p.y);
+          return `${k === 0 ? 'M' : 'L'}${px.x.toFixed(2)},${px.y.toFixed(2)}`;
+        })
+        .join(' ') + ' Z';
+    const d = [pathOf(loopPoints(model, face.outer)), ...face.holes.map((h) => pathOf(loopPoints(model, h)))].join(' ');
+    fills.push(
+      `<path d="${d}" fill="${face.selfTouching ? '#fee2e2' : fill}" fill-rule="evenodd" opacity="0.55" stroke="none"/>`,
+    );
+    rings.push(
+      `<path d="${pathOf(loopPoints(model, face.outer))}" fill="none" stroke="${face.selfTouching ? '#b91c1c' : '#0e7490'}" stroke-width="1.6"/>`,
+    );
+    face.holes.forEach((h) =>
+      rings.push(
+        `<path d="${pathOf(loopPoints(model, h))}" fill="none" stroke="#0e7490" stroke-width="1.2" stroke-dasharray="5 4"/>`,
+      ),
+    );
+    rows.push(
+      `<tr><td class="cid">${escapeXml(face.id)}</td><td class="val">${escapeXml(face.area.toDisplay())}</td><td>${face.holes.length}</td><td class="val">${escapeXml(face.sources.join(','))}</td>${face.selfTouching ? '<td>自接触</td>' : '<td>可点选</td>'}</tr>`,
+    );
+  });
+  return { drawing: [...fills, ...rings].join('\n'), rows: rows.join('\n'), fingerprint: model.sourceFingerprint };
 }
 
 export function exportSketchSvg(doc: SketchDoc, options: ExportOptions = {}): string {
@@ -148,6 +186,7 @@ export function exportSketchSvg(doc: SketchDoc, options: ExportOptions = {}): st
   const totalH = Math.max(view.height, 620);
   const ts = options.timestamp ?? new Date().toISOString();
   const title = options.title ?? doc.name;
+  const regionBlock = options.includeRegions ? regionGraphics(doc, view) : null;
 
   const segmentGraphics = doc.segments
     .map((s) => {
@@ -205,8 +244,14 @@ export function exportSketchSvg(doc: SketchDoc, options: ExportOptions = {}): st
     }),
   );
 
+  const pointRowsCount = doc.points.length;
+  const pointTableH = Math.min(pointRowsCount * 24 + 40, 250);
+  const regionRowCount = regionBlock ? regionBlock.rows.split('</tr>').length - 1 : 0;
+  const regionBlockH = regionBlock ? 70 + regionRowCount * 24 : 0;
+  const totalH2 = Math.max(totalH, 360 + pointTableH + regionBlockH);
+
   return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${totalH}" viewBox="0 0 ${totalW} ${totalH}" font-family="'Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${totalH2}" viewBox="0 0 ${totalW} ${totalH2}" font-family="'Noto Sans CJK SC','Microsoft YaHei',sans-serif">
   <metadata>${metadata}</metadata>
   <defs>
     ${arrowMarker('arrow')}
@@ -221,16 +266,17 @@ export function exportSketchSvg(doc: SketchDoc, options: ExportOptions = {}): st
       .val { font-variant-numeric: tabular-nums; white-space: nowrap; }
     </style>
   </defs>
-  <rect class="sheet" x="0" y="0" width="${totalW}" height="${totalH}"/>
+  <rect class="sheet" x="0" y="0" width="${totalW}" height="${totalH2}"/>
   <g id="drawing">
     <text x="24" y="34" font-size="18" font-weight="700" fill="#0f172a">${escapeXml(title)}</text>
     <text x="24" y="54" font-size="11" fill="#64748b">参数草图 · 导出时间 ${escapeXml(ts)} · ${escapeXml(stateText)}</text>
+    ${regionBlock ? `<g id="regions" data-source-fingerprint="${escapeXml(regionBlock.fingerprint)}">${regionBlock.drawing}</g>` : ''}
     ${segmentGraphics}
     ${pointGraphics}
     ${dimensionGraphics(doc, view)}
   </g>
   <g id="dimension-table" transform="translate(${view.width}, 0)">
-    <rect class="panel" x="0" y="0" width="${sidebarW}" height="${totalH}"/>
+    <rect class="panel" x="0" y="0" width="${sidebarW}" height="${totalH2}"/>
     <text x="18" y="34" font-size="15" font-weight="700" fill="#0f172a">尺寸说明</text>
     <text x="18" y="55" font-size="11" fill="#475569">工程：${escapeXml(doc.name)}</text>
     <text x="18" y="71" font-size="11" fill="#475569">自由度：${freedom.degreesOfFreedom}　点：${doc.points.length}　线段：${doc.segments.length}　硬约束：${doc.constraints.length}</text>
@@ -242,8 +288,8 @@ export function exportSketchSvg(doc: SketchDoc, options: ExportOptions = {}): st
         </table>
       </div>
     </foreignObject>
-    <text x="18" y="${320}" font-size="14" font-weight="700" fill="#0f172a">点坐标（精确有理数）</text>
-    <foreignObject x="12" y="332" width="${sidebarW - 24}" height="${totalH - 360}">
+    <text x="18" y="320" font-size="14" font-weight="700" fill="#0f172a">点坐标（精确有理数）</text>
+    <foreignObject x="12" y="332" width="${sidebarW - 24}" height="${pointTableH}">
       <div xmlns="http://www.w3.org/1999/xhtml">
         <table>
           <thead><tr><th>点</th><th>X</th><th>Y</th><th>自由状态</th></tr></thead>
@@ -251,6 +297,19 @@ export function exportSketchSvg(doc: SketchDoc, options: ExportOptions = {}): st
         </table>
       </div>
     </foreignObject>
+    ${
+      regionBlock
+        ? `<text x="18" y="${332 + pointTableH + 26}" font-size="14" font-weight="700" fill="#0f172a">区域（同一提交快照派生）</text>
+    <foreignObject x="12" y="${332 + pointTableH + 38}" width="${sidebarW - 24}" height="${regionBlockH}">
+      <div xmlns="http://www.w3.org/1999/xhtml">
+        <table>
+          <thead><tr><th>区域</th><th>面积</th><th>孔</th><th>来源线段</th><th>状态</th></tr></thead>
+          <tbody>${regionBlock.rows || '<tr><td colspan="5">无封闭区域</td></tr>'}</tbody>
+        </table>
+      </div>
+    </foreignObject>`
+        : ''
+    }
   </g>
 </svg>
 `;

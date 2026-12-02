@@ -3,6 +3,8 @@ import { Constraint, SketchDoc, constraintPoints, describeConstraint, findPoint,
 import type { FreedomInfo } from '../core/solver';
 import type { AcceptanceReport } from '../core/acceptance';
 import type { StoredProject } from '../store/db';
+import type { RegionFace, RegionModel } from '../core/regions';
+import type { RegionAcceptanceReport } from '../core/regionAcceptance';
 
 export interface GeometryPanelProps {
   doc: SketchDoc;
@@ -227,6 +229,7 @@ export interface DocumentPanelProps {
   onDemoTwo: () => void;
   onDemoBridged: () => void;
   onNewEmpty: () => void;
+  onRegionDemo: (kind: 'split' | 'overlay' | 'sparse' | 't' | 'gap' | 'ring' | 'dangling' | 'pinch') => void;
 }
 
 export function DocumentPanel(props: DocumentPanelProps) {
@@ -286,6 +289,17 @@ export function DocumentPanel(props: DocumentPanelProps) {
           <button onClick={props.onDemoBridged}>两矩形 + 等差桥</button>
           <button className="wide" onClick={props.onNewEmpty}>新建空白草图</button>
         </div>
+        <div className="tiny muted" style={{ marginTop: 8 }}>区域示例（自动开启区域模式）：</div>
+        <div className="demo-grid">
+          <button className="wide" onClick={() => props.onRegionDemo('split')}>4×3 贯穿竖线（两面各 6）</button>
+          <button onClick={() => props.onRegionDemo('overlay')}>外边叠线（来源集合）</button>
+          <button onClick={() => props.onRegionDemo('sparse')}>稀疏大线稿 + 横贯线</button>
+          <button onClick={() => props.onRegionDemo('ring')}>方框带孔（含孔零件）</button>
+          <button onClick={() => props.onRegionDemo('t')}>T 接不闭合（悬边）</button>
+          <button onClick={() => props.onRegionDemo('gap')}>小间隙（不吸附）</button>
+          <button onClick={() => props.onRegionDemo('dangling')}>环中悬线</button>
+          <button onClick={() => props.onRegionDemo('pinch')}>单点自接触</button>
+        </div>
       </div>
     </section>
   );
@@ -333,7 +347,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
 
 export function AcceptancePanel(props: { report: AcceptanceReport; onRefresh: () => void }) {
   return (
-    <section className="side-section">
+    <section className="side-section" data-acceptance="constraints">
       <h2>
         验收自检
         <button className="small" onClick={props.onRefresh}>
@@ -377,4 +391,153 @@ export function AcceptancePanel(props: { report: AcceptanceReport; onRefresh: ()
 export function pointDisplay(doc: SketchDoc, id: string): string {
   const p = findPoint(doc, id);
   return p ? `${p.name} (${p.x.toDisplay()}, ${p.y.toDisplay()})` : id;
+}
+
+export interface RegionPanelProps {
+  model: RegionModel;
+  selectedRegionId: string | null;
+  onSelectRegion: (id: string | null) => void;
+}
+
+export function RegionPanel(props: RegionPanelProps) {
+  const { model } = props;
+  const totalHoles = model.faces.reduce((acc, f) => acc + f.holes.length, 0);
+  const pickable = model.faces.filter((f) => !f.selfTouching).length;
+  return (
+    <section className="side-section">
+      <h2>
+        区域重建
+        <span className="count">{model.faces.length} 面</span>
+      </h2>
+      <div className="tiny muted" style={{ marginBottom: 8 }}>
+        全部由当前已提交线稿用精确有理数派生；源线改动后随文档自动重建。
+      </div>
+      <div className="stat-grid" style={{ marginBottom: 8 }}>
+        <span className="stat">输入线 <b>{model.lines.length}</b></span>
+        <span className="stat">节点 <b>{model.nodes.length}</b></span>
+        <span className="stat">最小边 <b>{model.edges.length}</b></span>
+        <span className="stat">有限面 <b>{model.faces.length}</b></span>
+        <span className="stat">可点选 <b>{pickable}</b></span>
+        <span className="stat">孔 <b>{totalHoles}</b></span>
+        <span className="stat">悬边 <b>{model.dangling.length}</b></span>
+        <span className="stat">自接触 <b>{model.selfTouchJunctions.length}</b></span>
+      </div>
+      <div className="tiny muted" style={{ marginBottom: 8 }}>
+        求交：扫描候选 <b className="mono">{model.candidatePairs}</b> / 两两{' '}
+        <b className="mono">{model.allPairs}</b> 对 · 实际切分 <b className="mono">{model.splitEvents}</b> 处
+      </div>
+      {model.rejected.length > 0 && (
+        <div className="tiny" style={{ color: '#b91c1c', marginBottom: 8 }}>
+          已忽略非正交/零长线段：{model.rejected.map((r) => `${r.segmentId}(${r.reason === 'zero-length' ? '零长' : '非正交'})`).join('、')}
+        </div>
+      )}
+
+      <div className="list">
+        {model.faces.length === 0 && <div className="empty-note">没有封闭的有限面。检查 T 接是否闭合或是否存在小间隙。</div>}
+        {model.faces.map((face) => (
+          <RegionFaceItem
+            key={face.id}
+            face={face}
+            selected={props.selectedRegionId === face.id}
+            onSelect={() => props.onSelectRegion(face.id === props.selectedRegionId ? null : face.id)}
+          />
+        ))}
+      </div>
+
+      {model.selfTouchJunctions.length > 0 && (
+        <div style={{ marginTop: 9 }}>
+          <div className="tiny" style={{ fontWeight: 700, color: '#7f1d1d' }}>
+            自接触接点（不强行闭合为零件）
+          </div>
+          <div className="list" style={{ maxHeight: 140 }}>
+            {model.selfTouchJunctions.map((j) => (
+              <div key={j.nodeId} className="item" style={{ cursor: 'default' }}>
+                <span className="mono tiny grow">
+                  ({j.x.toDisplay()}, {j.y.toDisplay()})
+                </span>
+                <span className="badge error">{j.faces.join('、')}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {model.dangling.length > 0 && (
+        <div style={{ marginTop: 9 }}>
+          <div className="tiny" style={{ fontWeight: 700, color: '#78350f' }}>
+            不围成面的悬边
+          </div>
+          <div className="tiny muted mono" style={{ marginTop: 3 }}>
+            {model.dangling
+              .flatMap((d) => d.sources)
+              .filter((v, i, a) => a.indexOf(v) === i)
+              .join('、')}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RegionFaceItem(props: { face: RegionFace; selected: boolean; onSelect: () => void }) {
+  const { face, selected } = props;
+  return (
+    <div
+      className={`item ${selected ? 'selected' : ''}`}
+      role="button"
+      tabIndex={0}
+      onClick={props.onSelect}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') props.onSelect();
+      }}
+    >
+      <span className="mono" style={{ fontWeight: 600, minWidth: 34 }}>{face.id}</span>
+      <span className="grow tiny">
+        面积 <b className="mono">{face.area.toDisplay()}</b>
+        {face.holes.length > 0 && <span className="muted"> · {face.holes.length} 孔</span>}
+        {face.selfTouching && <span className="badge error" style={{ marginLeft: 6 }}>自接触</span>}
+      </span>
+      <span className="tiny muted mono" title="来源线段">
+        {face.sources.join(',')}
+      </span>
+    </div>
+  );
+}
+
+export function RegionAcceptancePanel(props: { report: RegionAcceptanceReport; onRefresh: () => void }) {
+  return (
+    <section className="side-section" data-acceptance="regions">
+      <h2>
+        区域验收自检
+        <button className="small" onClick={props.onRefresh}>
+          重新运行
+        </button>
+      </h2>
+      <div className="tiny muted" style={{ marginBottom: 8 }}>
+        与画布区域覆盖使用同一个重建引擎，{props.report.allPassed ? '全部通过' : '存在失败项'}。
+      </div>
+      <div className="stack">
+        {props.report.steps.map((step) => (
+          <div key={step.id} className={`accept-step ${step.pass ? 'pass' : 'fail'}`}>
+            <div className="head">
+              <span>{step.pass ? '✓' : '✗'}</span>
+              <span>{step.title}</span>
+            </div>
+            <ul>
+              {step.details.map((d, i) => (
+                <li key={i}>{d}</li>
+              ))}
+            </ul>
+            <div className="stat-grid">
+              {Object.entries(step.stats).map(([k, v]) => (
+                <span className="stat" key={k}>
+                  {k}: <b>{Array.isArray(v) ? v.join(',') : v}</b>
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
 }

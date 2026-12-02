@@ -12,8 +12,10 @@ export interface ToolbarProps {
   canUndo: boolean;
   canRedo: boolean;
   dragging: boolean;
+  regionMode: boolean;
   onTool: (tool: Tool) => void;
   onDimKind: (kind: DimKind) => void;
+  onToggleRegions: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onClearSelection: () => void;
@@ -39,6 +41,13 @@ export function Toolbar(props: ToolbarProps) {
           {t.label}
         </button>
       ))}
+      <button
+        className={props.regionMode ? 'active' : ''}
+        title="正交线稿转区域：半边追踪有限面、孔与悬边（R）"
+        onClick={props.onToggleRegions}
+      >
+        区域
+      </button>
       {props.tool === 'dimension' && (
         <select
           aria-label="约束类型"

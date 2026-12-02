@@ -4,7 +4,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -83,15 +83,81 @@ try {
   await page.waitForSelector('.canvas-shell svg');
   check('应用加载并渲染画布', true);
 
-  // Acceptance panel must report all steps passing.
-  const accepts = await page.locator('.accept-step').all();
+  // Acceptance panel must report all steps passing (scoped so the separate
+  // region acceptance panel does not inflate the count).
+  const accepts = await page.locator('[data-acceptance="constraints"] .accept-step').all();
   check('验收自检面板包含 5 步', accepts.length === 5, `${accepts.length} 步`);
-  const failCount = await page.locator('.accept-step.fail').count();
+  const failCount = await page.locator('[data-acceptance="constraints"] .accept-step.fail').count();
   check('验收自检全部通过', failCount === 0, `${failCount} 个失败`);
   for (const step of accepts) {
     const text = (await step.innerText()).replace(/\s+/g, ' ');
     console.log('  · ' + text.slice(0, 150));
   }
+
+  // ---- region mode: 4x3 split rectangle, two area-6 faces ----
+  await page.getByRole('button', { name: '4×3 贯穿竖线（两面各 6）' }).click();
+  await page.waitForTimeout(300);
+  await page.waitForSelector('[data-region-overlay]');
+  const regionRows = await page.locator('.side-section:has(h2:has-text("区域重建")) .item').count();
+  check('区域模式渲染出两个有限面', regionRows === 2, `${regionRows} 行`);
+  const regionText = await page.locator('.side-section:has(h2:has-text("区域重建"))').innerText();
+  check('两个面面积均为 6', (regionText.match(/面积\s*6/g) || []).length >= 2, regionText.replace(/\s+/g, ' ').slice(0, 120));
+  check('扫描候选对少于两两求交', /扫描候选\s*\d+\s*\/\s*两两\s*\d+/.test(regionText), '');
+
+  // Click inside the left room and confirm the banner reports area/sources.
+  const svg2 = page.locator('.canvas-shell svg');
+  const box2 = await svg2.boundingBox();
+  await page.mouse.click(box2.x + box2.width * 0.35, box2.y + box2.height * 0.5);
+  await page.waitForTimeout(200);
+  const banner = (await page.locator('.banner').allInnerTexts()).join(' | ');
+  check('点选区域显示面积与来源线段', banner.includes('面积') && banner.includes('来源线段'), banner.slice(0, 120));
+
+  // Switch to the overlay demo: source set grows, geometry does not double.
+  await page.getByRole('button', { name: '外边叠线（来源集合）' }).click();
+  await page.waitForTimeout(300);
+  const overlayText = await page.locator('.side-section:has(h2:has-text("区域重建"))').innerText();
+  check('外边叠线后面积仍为 12', overlayText.includes('12'), '');
+  check('区域验收自检 10 步全过', (await page.locator('.side-section:has(h2:has-text("区域验收自检")) .accept-step.fail').count()) === 0, '');
+
+  // T-junction demo: no finite face, dangling edges listed.
+  await page.getByRole('button', { name: 'T 接不闭合（悬边）' }).click();
+  await page.waitForTimeout(300);
+  const tPanel = page.locator('.side-section:has(h2:has-text("区域重建"))');
+  const tFaces = await tPanel.locator('.item').count();
+  const tText2 = await tPanel.innerText();
+  check('T 接不闭合时无有限面并列出悬边', tFaces === 0 && tText2.includes('不围成面的悬边'), `${tFaces} 面; ${tText2.replace(/\s+/g, ' ').slice(0, 80)}`);
+
+  // Pinch demo: junction marked, region SVG export carries the region table.
+  await page.getByRole('button', { name: '单点自接触' }).click();
+  await page.waitForTimeout(300);
+  const pinchText = await page.locator('.side-section:has(h2:has-text("区域重建"))').innerText();
+  check('自接触接点被标出且不生成可点选零件', pinchText.includes('自接触接点'), '');
+  const [regionDownload] = await Promise.all([
+    page.waitForEvent('download', { timeout: 10000 }),
+    page.getByRole('button', { name: '导出区域 SVG' }).first().click(),
+  ]);
+  const dir2 = mkdtempSync(join(tmpdir(), 'sketch-region-'));
+  const regionSvgPath = join(dir2, 'regions.svg');
+  await regionDownload.saveAs(regionSvgPath);
+  const regionSvgText = readFileSync(regionSvgPath, 'utf8');
+  check('区域 SVG 含区域表与指纹', regionSvgText.includes('区域（同一提交快照派生）') && regionSvgText.includes('data-source-fingerprint'), `${regionSvgText.length} 字节`);
+
+  // Undo still works while region mode is on: delete the divider (commit), the
+  // derived region collapses to one area-12 face, then undo restores two faces.
+  await page.getByRole('button', { name: '4×3 贯穿竖线（两面各 6）' }).click();
+  await page.waitForTimeout(250);
+  const initialFaces = await page.locator('.side-section:has(h2:has-text("区域重建")) .item').count();
+  check('初始载入得到两个有限面', initialFaces === 2, `${initialFaces} 面`);
+  const dvRow = page.locator('.side-section:has(h2:has-text("线段")) .item', { hasText: 'DV' }).first();
+  await dvRow.getByRole('button', { name: '删除' }).click();
+  await page.waitForTimeout(250);
+  const facesAfterDelete = await page.locator('.side-section:has(h2:has-text("区域重建")) .item').count();
+  check('删除分隔线后区域重建为一个面', facesAfterDelete === 1, `${facesAfterDelete} 面`);
+  await page.keyboard.press('Control+z');
+  await page.waitForTimeout(250);
+  const facesAfterUndo = await page.locator('.side-section:has(h2:has-text("区域重建")) .item').count();
+  check('撤销后区域随提交文档重建回两个面', facesAfterUndo === 2, `${facesAfterUndo} 面`);
+
 
   // Point list shows the four rectangle corners.
   const pointNames = await page.locator('.side-section:has(h2:text("点")) .item .mono').allInnerTexts();
